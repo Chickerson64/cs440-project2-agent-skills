@@ -30,16 +30,15 @@ Symlinks at skills/, skill folders, and SKILL.md are rejected, including interna
 links. This validates ordinary filesystem paths, not concurrent hostile changes.
 """
 
-from collections import Counter
-from dataclasses import dataclass
 import json
 import math
-from pathlib import Path
 import re
-
+from collections import Counter
+from dataclasses import dataclass
+from pathlib import Path
 
 _NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]*\Z")
-_STOP = frozenset('a an and are as at be before by for from in is it of on or the to with'.split())
+_STOP = frozenset(['a', 'an', 'and', 'are', 'as', 'at', 'be', 'before', 'by', 'for', 'from', 'in', 'is', 'it', 'of', 'on', 'or', 'the', 'to', 'with'])
 
 
 @dataclass(frozen=True)
@@ -118,12 +117,16 @@ def _tokens(text: str) -> Counter:
     return Counter(t for t in re.findall(r'[^\W_]+', text.casefold()) if t not in _STOP)
 
 
+class _ThresholdTypeError(TypeError, ValueError):
+    """Invalid threshold type; retain ValueError compatibility for callers."""
+
+
 class SkillManager:
     """Discover trusted instruction text without importing the agent or Ollama."""
 
     def __init__(self, workspace_root: str | Path, threshold: float = 0.25):
         if isinstance(threshold, bool) or not isinstance(threshold, (float, int)):
-            raise ValueError('threshold must be a number in [0, 1]')
+            raise _ThresholdTypeError('threshold must be a number in [0, 1]')
         if not math.isfinite(threshold) or not 0 <= threshold <= 1:
             raise ValueError('threshold must be finite and in [0, 1]')
         self.workspace_root = Path(workspace_root).resolve()
