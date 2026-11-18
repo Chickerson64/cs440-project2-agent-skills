@@ -11,6 +11,8 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+from skill_manager import SkillManager
+
 DOC_NAMES = ("AGENTS.md", "README.md", "pyproject.toml", "package.json")
 HELP_TEXT = "/help, /memory, /session, /reset, /exit"
 WELCOME_ART = (
@@ -233,6 +235,7 @@ class MiniAgent:
         depth=0,
         max_depth=1,
         read_only=False,
+        skill_threshold=0.25,
     ):
         self.model_client = model_client
         self.workspace = workspace
@@ -251,6 +254,18 @@ class MiniAgent:
             "history": [],
             "memory": {"task": "", "files": [], "notes": []},
         }
+        self.skill_manager = SkillManager(self.root, threshold=skill_threshold)
+        self.active_skill = None
+        self.skill_prompt = None
+        self.skill_turn_id = None
+        self.skill_match = None
+        self.skill_method = None
+        self.skill_errors = []
+        self.skills = self.skill_manager.discover()
+        self.log_skill_event("discovered", skills=[
+            {"name": skill.name, "description": skill.description, "source_path": str(skill.path)}
+            for skill in self.skills
+        ], errors=list(self.skill_manager.errors))
         self.tools = self.build_tools()
         self.prefix = self.build_prefix()
         self.session_path = self.session_store.save(self.session)
@@ -279,6 +294,12 @@ class MiniAgent:
     ###############################################
     def build_tools(self):
         tools = {
+            "activate_skill": {
+                "schema": {"skill_name": "str"},
+                "risky": False,
+                "description": "Load a named skill for this request; existing permissions still apply.",
+                "run": self.tool_activate_skill,
+            },
             "list_files": {
                 "schema": {"path": "str='.'"},
                 "risky": False,
@@ -418,6 +439,7 @@ class MiniAgent:
     def prompt(self, user_message):
         return "\n\n".join([
             self.prefix,
+            self.skill_context(),
             self.memory_text(),
             "Transcript:\n" + self.history_text(),
             "Current user request:\n" + user_message,
@@ -438,7 +460,86 @@ class MiniAgent:
         note = f"{name}: {clip(str(result).replace(chr(10), ' '), 220)}"
         self.remember(memory["notes"], note, 5)
 
+    def log_skill_event(self, event, **details):
+        """Append audit evidence; loading/final model text never verifies completion.
+
+        Logging failures are warned about without changing agent/tool outcomes.
+        Each request has a turn ID; child agents retain separate session IDs.
+        """
+        match = self.skill_match
+        record = {
+            "timestamp": now(), "session_id": self.session["id"],
+            "turn_id": self.skill_turn_id, "depth": self.depth,
+            "event": event, "user_prompt": self.skill_prompt,
+            "threshold": self.skill_manager.threshold,
+            "candidates": ([{"name": c.skill.name, "score": c.score} for c in match.candidates]
+                           if match else []),
+            "decision": match.reason if match else None,
+            "activation_method": self.skill_method,
+            "selected_skill": self.active_skill.name if self.active_skill else None,
+            "source_path": str(self.active_skill.path) if self.active_skill else None,
+            "verified_completion": False,
+            **details,
+        }
+        try:
+            directory = self.root / ".mini-coding-agent"
+            path = directory / "skill-events.jsonl"
+            if directory.is_symlink() or path.is_symlink():
+                raise OSError("refusing symlinked skill log")
+            directory.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(record, ensure_ascii=True) + "\n")
+        except OSError as exc:
+            logging.getLogger(__name__).warning("Could not append skill audit event: %s", exc)
+
+    def skill_context(self):
+        catalog = "\n".join(f"- {skill.name}: {skill.description}" for skill in self.skills) or "- none"
+        context = "Available skills (activate_skill loads instructions):\n" + catalog
+        context += "\nSkills apply only to the current request and never override tool permissions."
+        if self.active_skill:
+            context += (f"\nActive skill: {self.active_skill.name}\n"
+                        f"Purpose: {self.active_skill.description}\nInstructions:\n"
+                        + self.skill_manager.active_instructions())
+        return context
+
+    def activate_skill(self, name, method):
+        self.active_skill = self.skill_manager.activate(name)
+        self.skill_method = method
+        self.log_skill_event("activated", status="instructions_loaded")
+        # Do not persist instruction text in transcript/memory across requests.
+        return f"Loaded skill {self.active_skill.name} for the current request. Completion is unverified."
+
+    def tool_activate_skill(self, args):
+        return self.activate_skill(args["skill_name"], "tool")
+
     def ask(self, user_message):
+        self.skill_prompt = user_message
+        self.skill_turn_id = uuid.uuid4().hex
+        self.active_skill = None
+        self.skill_method = None
+        self.skill_match = None
+        self.skill_errors = []
+        try:
+            self.skills = self.skill_manager.discover()  # Also clears manager activation.
+            self.log_skill_event("discovered", skills=[
+                {"name": skill.name, "description": skill.description, "source_path": str(skill.path)}
+                for skill in self.skills
+            ], errors=list(self.skill_manager.errors))
+            self.skill_match = self.skill_manager.match(user_message)
+            selected = self.skill_match.selected_skill
+            self.log_skill_event("matched", matched_skill=selected.name if selected else None,
+                                 score=self.skill_match.score)
+            if selected:
+                self.activate_skill(selected.name, "automatic")
+            return self._ask(user_message)
+        except Exception as exc:
+            logging.getLogger(__name__).debug("Agent request failed", exc_info=True)
+            self.log_skill_event("final", status="error", error=str(exc), errors=self.skill_errors)
+            raise
+        finally:
+            self.active_skill = None
+
+    def _ask(self, user_message):
         memory = self.session["memory"]
         if not memory["task"]:
             memory["task"] = clip(user_message.strip(), 300)
@@ -458,6 +559,12 @@ class MiniAgent:
                 name = payload.get("name", "")
                 args = payload.get("args", {})
                 result = self.run_tool(name, args)
+                error = result if result.startswith("error:") else None
+                if name == "run_shell" and not result.startswith("exit_code: 0\n"):
+                    error = result
+                if error:
+                    self.skill_errors.append(error)
+                self.log_skill_event("tool_result", tool=name, args=args, result=result, error=error)
                 self.record(
                     {
                         "role": "tool",
@@ -471,12 +578,15 @@ class MiniAgent:
                 continue
 
             if kind == "retry":
+                self.skill_errors.append(payload)
+                self.log_skill_event("retry", error=payload)
                 self.record({"role": "assistant", "content": payload, "created_at": now()})
                 continue
 
             final = (payload or raw).strip()
             self.record({"role": "assistant", "content": final, "created_at": now()})
             self.remember(memory["notes"], clip(final, 220), 5)
+            self.log_skill_event("final", status="model_final", result=final, errors=self.skill_errors)
             return final
 
         if attempts >= max_attempts and tool_steps < self.max_steps:
@@ -484,6 +594,7 @@ class MiniAgent:
         else:
             final = "Stopped after reaching the step limit without a final answer."
         self.record({"role": "assistant", "content": final, "created_at": now()})
+        self.log_skill_event("final", status="stopped", result=final, errors=self.skill_errors)
         return final
 
     #############################################################
@@ -506,6 +617,7 @@ class MiniAgent:
             return f"error: repeated identical tool call for {name}; choose a different tool or return a final answer"
         if tool["risky"] and not self.approve(name, args):
             return f"error: approval denied for {name}"
+        self.log_skill_event("attempted_execution", tool=name, args=args)
         try:
             return clip(tool["run"](args))
         except Exception as exc:
@@ -533,6 +645,14 @@ class MiniAgent:
 
     def validate_tool(self, name, args):
         args = args or {}
+
+        if name == "activate_skill":
+            skill_name = args.get("skill_name")
+            if not isinstance(skill_name, str):
+                raise TypeError("skill_name must be a string")
+            if skill_name not in {skill.name for skill in self.skills}:
+                raise ValueError("skill_name must name an available skill")
+            return
 
         if name == "list_files":
             path = self.path(args.get("path", "."))
@@ -713,6 +833,7 @@ class MiniAgent:
         return text[start:end]
 
     def reset(self):
+        self.active_skill = None
         self.session["history"] = []
         self.session["memory"] = {"task": "", "files": [], "notes": []}
         self.session_store.save(self.session)
@@ -860,6 +981,7 @@ class MiniAgent:
             depth=self.depth + 1,
             max_depth=self.max_depth,
             read_only=True,
+            skill_threshold=self.skill_manager.threshold,
         )
         child.session["memory"]["task"] = task
         child.session["memory"]["notes"] = [clip(self.history_text(), 300)]
