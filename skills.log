@@ -1,0 +1,16 @@
+{
+  "timestamp": "2026-11-22T18:00:00+00:00",
+  "session_id": "20261122-180000-abc123",
+  "event": "prompt_match | tool_activate",
+  "prompt": "<user_message or trigger context>",
+  "similarity": {
+    "threshold": 0.25,
+    "top_score": 0.6124,
+    "selected": "environment-contract",
+    "reason": "selected: score meets threshold",
+    "candidates": [
+      {"name": "environment-contract", "score": 0.6124}
+    ]
+  },
+  "executed_skill": "environment-contract"
+}
